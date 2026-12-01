@@ -222,7 +222,11 @@ const state = {
   exportTarget: { tahap: 'proposal', idKti: '' },
   isFocusMode: false,
   confirmCallback: null,
-  notifPollTimer: null
+  notifPollTimer: null,
+  chatOpen: false,
+  chatFilter: 'all',
+  chatTopic: 'UMUM',
+  chatKtiId: ''
 };
 
 // ==================== PURE-JS SHA-256 (HTTP & FILE:// SAFE) ====================
@@ -319,6 +323,7 @@ document.addEventListener('DOMContentLoaded', function () {
     } else if (ev.key === 'Escape') {
       const np = document.getElementById('notifPanel');
       if (np) np.classList.add('hidden');
+      if (state.chatOpen) closeChatDrawer();
     }
   });
   document.addEventListener('click', function (ev) {
@@ -699,16 +704,20 @@ async function restoreSessionIfPresent() {
 
 function logoutUser() {
   if (state.isFocusMode) toggleFocusMode(false);
+  if (state.chatOpen) closeChatDrawer();
   clearInterval(state.notifPollTimer);
   state.notifPollTimer = null;
   state.user = null;
   state.guruPage = 'dashboard';
   state.guruSelectedKtiId = '';
+  state.chatKtiId = '';
   localStorage.removeItem(STORAGE_KEYS.SESSION);
   document.getElementById('navUserBox').classList.add('hidden');
   document.getElementById('navUserBox').classList.remove('flex');
   const notifWrap = document.getElementById('navNotifWrap');
   if (notifWrap) notifWrap.classList.add('hidden');
+  const chatWrap = document.getElementById('navChatWrap');
+  if (chatWrap) chatWrap.classList.add('hidden');
   const notifPanel = document.getElementById('notifPanel');
   if (notifPanel) notifPanel.classList.add('hidden');
   showView('viewLogin');
@@ -742,6 +751,8 @@ function routeByRole() {
   navBox.classList.add('flex');
   const notifWrap = document.getElementById('navNotifWrap');
   if (notifWrap) notifWrap.classList.remove('hidden');
+  const chatWrap = document.getElementById('navChatWrap');
+  if (chatWrap) chatWrap.classList.remove('hidden');
   document.getElementById('navUserName').textContent = state.user.nama_lengkap;
   document.getElementById('navUserRole').textContent = formatRoleLabel(state.user.role);
 
@@ -780,6 +791,7 @@ function startNotifPolling() {
         state.workspace.activeKti = res.workspace.activeKti;
       }
       renderNotifications();
+      if (state.chatOpen) renderChatMessages();
     } catch (e) {}
   }, 60000);
 }
@@ -843,6 +855,13 @@ function renderNotifications() {
     badge.classList.toggle('hidden', unreadCount === 0);
   }
 
+  const unreadChatCount = list.filter((n) => n.target && n.target.openChat && isNotificationUnread(n)).length;
+  const chatBadge = document.getElementById('navChatBadge');
+  if (chatBadge) {
+    chatBadge.textContent = unreadChatCount > 99 ? '99+' : String(unreadChatCount);
+    chatBadge.classList.toggle('hidden', unreadChatCount === 0);
+  }
+
   const listEl = document.getElementById('notifList');
   if (!listEl) return;
 
@@ -897,10 +916,15 @@ async function handleNotificationClick(idx) {
       state.viewingStage = t.tahap;
       updateStageTabsUi();
     }
-    selectSiswaSection(t.section || 'COVER');
+    if (t.openChat) {
+      openChatDrawer('UMUM', t.id_kti);
+    } else {
+      selectSiswaSection(t.section || 'COVER');
+    }
   } else if (t.view === 'guru' && t.id_kti) {
     if (t.section) state.guruSelectedCode = t.section;
     await selectGuruTeam(t.id_kti, true, t.tahap);
+    if (t.openChat) openChatDrawer('UMUM', t.id_kti);
   } else if (t.view === 'admin') {
     switchAdminTab(t.tab || 'monitoring');
   }
@@ -1095,6 +1119,9 @@ function populateCoverMetadataForm() {
   const members = String(kti.nama_tim || state.user.nama_lengkap || '').split(',').map((s) => s.trim()).filter(Boolean);
   renderTeamMembersInputs(members.length ? members : [state.user.nama_lengkap]);
 
+  const noteInput = document.getElementById('coverSubmitNote');
+  if (noteInput) noteInput.value = '';
+
   const titleLogs = (state.workspace.logs || []).filter((l) => String(l.id_bagian) === ('JUDUL-' + kti.id_kti));
   const logBox = document.getElementById('titleLogContainer');
   if (titleLogs.length) {
@@ -1103,13 +1130,8 @@ function populateCoverMetadataForm() {
     const boxStyle = isRev
       ? 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800/60'
       : (isAcc ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60' : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700');
-    logBox.innerHTML = '<div class="text-xs font-heading font-bold text-slate-700 dark:text-slate-200 mb-1.5">Catatan Review Judul Penelitian:</div>' +
-      titleLogs.slice().reverse().map((l) => `
-        <div class="p-3 rounded-xl border text-xs mb-1.5 ${boxStyle}">
-          <div class="flex justify-between text-[10px] text-slate-500 dark:text-slate-400 mb-0.5"><span class="font-bold">${escapeHtml(l.pengirim)}</span><span>${new Date(l.timestamp).toLocaleString('id-ID')}</span></div>
-          <div class="text-slate-800 dark:text-slate-100">${escapeHtml(l.catatan)}</div>
-        </div>
-      `).join('');
+    logBox.innerHTML = '<div class="text-xs font-heading font-bold text-slate-700 dark:text-slate-200 mb-1.5">Riwayat &amp; Catatan Review Judul Penelitian:</div>' +
+      titleLogs.slice().reverse().map((l) => renderCompactLogCard(l, boxStyle)).join('');
   } else {
     logBox.innerHTML = '';
   }
@@ -1151,14 +1173,20 @@ async function saveCoverMetadata(statusJudul) {
   if (!judul) return showToast('Judul penelitian wajib diisi.', 'warning');
   if (!team.length) return showToast('Minimal isi 1 nama peneliti.', 'warning');
 
+  const noteEl = document.getElementById('coverSubmitNote');
+  const catatanPengaju = noteEl ? noteEl.value.trim() : '';
+
   try {
     await callBackend('saveCoverMetadata', {
       id_kti: kti.id_kti,
       judul,
       nama_tim: team.join(', '),
       bidang,
-      status_judul: statusJudul
+      status_judul: statusJudul,
+      catatan_pengaju: catatanPengaju,
+      pengirim: state.user ? state.user.nama_lengkap : ''
     });
+    if (noteEl) noteEl.value = '';
     await refreshWorkspaceFromBackend(kti.id_kti);
     showToast(statusJudul === 'review' ? 'Judul diajukan untuk review pembimbing!' : 'Metadata sampul disimpan.', 'success');
   } catch (err) {
@@ -1748,15 +1776,10 @@ function renderSectionRevisionLogs(idBagian) {
     box.innerHTML = '<div class="text-xs text-slate-400 italic py-2">Belum ada catatan revisi untuk bagian ini.</div>';
     return;
   }
-  box.innerHTML = logs.slice().reverse().map((l) => `
-    <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700/80 text-xs space-y-1">
-      <div class="flex items-center justify-between text-[11px]">
-        <span class="font-heading font-bold text-slate-800 dark:text-slate-100">${escapeHtml(l.pengirim)} <span class="font-mono text-slate-400 font-normal">• v${l.versi}</span></span>
-        <span class="text-slate-400">${new Date(l.timestamp).toLocaleString('id-ID')}</span>
-      </div>
-      <p class="text-slate-600 dark:text-slate-300 leading-relaxed">${escapeHtml(l.catatan)}</p>
-    </div>
-  `).join('');
+  box.innerHTML = logs.slice().reverse().map((l) => renderCompactLogCard(
+    l,
+    'bg-slate-50 dark:bg-slate-900 border-slate-200/80 dark:border-slate-700/80'
+  )).join('');
 }
 
 function promptAdvanceToLaporan() {
@@ -2078,10 +2101,16 @@ function renderGuruTeamList() {
               <span class="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300">${st.revisi || 0} Revisi</span>
               <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">${st.acc || 0} ACC</span>
             </div>
-            <button type="button" onclick="openGuruReviewForTeam('${k.id_kti}')" class="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-heading font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors">
-              <span>Review Naskah</span>
-              <i data-lucide="arrow-right" class="w-3.5 h-3.5"></i>
-            </button>
+            <div class="flex items-center gap-1.5">
+              <button type="button" onclick="openChatForTeam('${k.id_kti}')" class="px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-950/40 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-xs font-heading font-bold inline-flex items-center gap-1 transition-colors" title="Chat Bimbingan &amp; Log Revisi">
+                <i data-lucide="messages-square" class="w-3.5 h-3.5 text-red-600 dark:text-red-400"></i>
+                <span>Chat</span>
+              </button>
+              <button type="button" onclick="openGuruReviewForTeam('${k.id_kti}')" class="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-heading font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors">
+                <span>Review Naskah</span>
+                <i data-lucide="arrow-right" class="w-3.5 h-3.5"></i>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -2124,12 +2153,12 @@ function renderGuruSelectedTeamDetail() {
   document.getElementById('guruSelectedMeta').textContent = `Tim: ${kti.nama_tim} • Topik: ${kti.bidang}`;
   document.getElementById('btnGuruDownloadLaporan').classList.toggle('hidden', kti.tahap_aktif !== 'laporan');
 
-  // Title ACC logic: hide title revision inputs if already ACC, show only last title note
+  // Title ACC & Revision History logic
   const isTitleAcc = kti.status_judul === 'acc';
   document.getElementById('guruTitleDecisionForm').classList.toggle('hidden', isTitleAcc);
+  const titleLogs = (state.workspace.logs || []).filter((l) => String(l.id_bagian) === ('JUDUL-' + kti.id_kti));
   const titleLastBox = document.getElementById('guruTitleLastNoteBox');
   if (isTitleAcc) {
-    const titleLogs = (state.workspace.logs || []).filter((l) => l.id_bagian === ('JUDUL-' + kti.id_kti));
     const lastTitleLog = titleLogs.length ? titleLogs[titleLogs.length - 1] : null;
     titleLastBox.innerHTML = lastTitleLog
       ? `<strong>Judul Sudah ACC</strong> • Catatan terakhir (${escapeHtml(lastTitleLog.pengirim)}, ${new Date(lastTitleLog.timestamp).toLocaleString('id-ID')}): <em>${escapeHtml(lastTitleLog.catatan)}</em>`
@@ -2137,6 +2166,20 @@ function renderGuruSelectedTeamDetail() {
     titleLastBox.classList.remove('hidden');
   } else {
     titleLastBox.classList.add('hidden');
+  }
+
+  const guruTitleLogsEl = document.getElementById('guruTitleLogs');
+  const guruTitleLogCountEl = document.getElementById('guruTitleLogCount');
+  if (guruTitleLogCountEl) guruTitleLogCountEl.textContent = titleLogs.length + ' catatan';
+  if (guruTitleLogsEl) {
+    guruTitleLogsEl.innerHTML = titleLogs.length
+      ? titleLogs.slice().reverse().map((l) => renderCompactLogCard(
+          l,
+          detectClientLogSenderRole(l) === 'siswa'
+            ? 'bg-sky-50/70 dark:bg-sky-950/30 border-sky-200 dark:border-sky-800/60'
+            : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+        )).join('')
+      : '<div class="text-xs text-slate-400 italic">Belum ada riwayat revisi atau diskusi judul.</div>';
   }
 
   const propBtn = document.getElementById('guruStageTabProposal');
@@ -2304,17 +2347,14 @@ function renderGuruSectionReader() {
   if (isSectionAcc) {
     const lastLog = logs.length ? logs[logs.length - 1] : null;
     lastNoteContent.innerHTML = lastLog
-      ? `<div class="text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">${escapeHtml(lastLog.pengirim)} • v${lastLog.versi} • ${new Date(lastLog.timestamp).toLocaleString('id-ID')}</div><p>${escapeHtml(lastLog.catatan)}</p>`
+      ? `<div class="text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">${escapeHtml(lastLog.pengirim)} • ${Number(lastLog.versi || 0) > 0 ? 'v' + lastLog.versi : 'Chat'} • ${new Date(lastLog.timestamp).toLocaleString('id-ID')}</div><p>${escapeHtml(lastLog.catatan)}</p>`
       : '<p class="italic text-slate-500">Disetujui tanpa catatan revisi tambahan.</p>';
     lastNoteBox.classList.remove('hidden');
   } else {
     lastNoteBox.classList.add('hidden');
-    document.getElementById('guruSectionLogs').innerHTML = logs.length ? logs.slice().reverse().map((l) => `
-      <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs">
-        <div class="flex justify-between text-[10px] text-slate-400 mb-0.5"><span>${escapeHtml(l.pengirim)} • v${l.versi}</span><span>${new Date(l.timestamp).toLocaleString('id-ID')}</span></div>
-        <div>${escapeHtml(l.catatan)}</div>
-      </div>
-    `).join('') : '<div class="text-xs text-slate-400 italic">Belum ada riwayat catatan.</div>';
+    document.getElementById('guruSectionLogs').innerHTML = logs.length
+      ? logs.slice().reverse().map((l) => renderCompactLogCard(l, 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700')).join('')
+      : '<div class="text-xs text-slate-400 italic">Belum ada riwayat catatan.</div>';
   }
   refreshIcons();
 }
@@ -2702,5 +2742,322 @@ async function executeDocumentExport(format) {
     showToast(`${res.fileName} berhasil diunduh!`, 'success');
   } catch (err) {
     showToast(err.message, 'error');
+  }
+}
+
+// ==================== CHAT BIMBINGAN & SEMUA LOG REVISI ====================
+
+function detectClientLogSenderRole(logRow) {
+  if (!logRow) return 'guru';
+  if (logRow.sender_role === 'siswa' || logRow.sender_role === 'guru') return logRow.sender_role;
+  const idLog = String(logRow.id_log || '');
+  if (idLog.indexOf('CHAT-S-') === 0 || idLog.indexOf('LOG-S-') === 0) return 'siswa';
+  if (idLog.indexOf('CHAT-G-') === 0 || idLog.indexOf('LOG-G-') === 0) return 'guru';
+  const cat = String(logRow.catatan || '');
+  if (cat.indexOf('[Mengajukan Review Judul]') === 0) return 'siswa';
+  if (cat.indexOf('[Status Judul:') === 0) return 'guru';
+  const senderName = String(logRow.pengirim || '').trim().toLowerCase();
+  const matched = (state.workspace.users || []).find((u) => String(u.nama_lengkap || '').trim().toLowerCase() === senderName);
+  if (matched) return (matched.role === 'guru' || matched.role === 'admin') ? 'guru' : 'siswa';
+  return 'guru';
+}
+
+function renderCompactLogCard(l, boxStyle) {
+  const senderRole = detectClientLogSenderRole(l);
+  const roleTag = senderRole === 'siswa'
+    ? '<span class="px-1.5 py-0.5 rounded bg-sky-100 text-sky-700 dark:bg-sky-900/60 dark:text-sky-300 font-heading font-bold text-[10px]">Santri</span>'
+    : '<span class="px-1.5 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-900/60 dark:text-red-300 font-heading font-bold text-[10px]">Pembimbing</span>';
+  const verLabel = Number(l.versi || 0) > 0 ? 'v' + l.versi : 'Chat';
+  const timeStr = l.timestamp ? new Date(l.timestamp).toLocaleString('id-ID') : '';
+  return `
+    <div class="p-3 rounded-xl border text-xs mb-1.5 ${boxStyle}">
+      <div class="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-slate-500 dark:text-slate-400 mb-1">
+        <span class="inline-flex items-center gap-1.5">
+          ${roleTag}
+          <span class="font-bold text-slate-700 dark:text-slate-200">${escapeHtml(l.pengirim)}</span>
+          <span class="font-mono">• ${verLabel}</span>
+        </span>
+        <span>${timeStr}</span>
+      </div>
+      <div class="text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-line">${escapeHtml(l.catatan)}</div>
+    </div>
+  `;
+}
+
+function resolveLogTopicInfo(logRow, kti) {
+  const idKti = kti ? String(kti.id_kti) : '';
+  const lid = String(logRow.id_bagian || '');
+  if (lid === ('JUDUL-' + idKti)) {
+    return { group: 'judul', label: 'Judul Penelitian', short: 'Judul', tahap: '', section: 'COVER' };
+  }
+  if (lid === ('CHAT-' + idKti)) {
+    return { group: 'umum', label: 'Diskusi Umum', short: 'Umum', tahap: '', section: '' };
+  }
+  if (lid.indexOf('TOPIC-' + idKti + '|') === 0) {
+    const parts = lid.split('|');
+    const tahap = parts[1] || 'proposal';
+    const kode = parts[2] || '';
+    const meta = getSectionMeta(kode, idKti, tahap);
+    const tahapLbl = tahap === 'laporan' ? 'Laporan' : 'Proposal';
+    return { group: tahap, label: `${tahapLbl} • ${meta.short}`, short: meta.short, tahap, section: kode };
+  }
+  const bag = (state.workspace.bagians || []).find((b) => String(b.id_bagian) === lid);
+  if (bag) {
+    const meta = getSectionMeta(bag.kode_bagian, idKti, bag.tahap);
+    const tahapLbl = bag.tahap === 'laporan' ? 'Laporan' : 'Proposal';
+    return { group: bag.tahap, label: `${tahapLbl} • ${meta.short}`, short: meta.short, tahap: bag.tahap, section: bag.kode_bagian };
+  }
+  return { group: 'umum', label: 'Log Bimbingan', short: 'Log', tahap: '', section: '' };
+}
+
+function openChatForTeam(idKti) {
+  openChatDrawer('UMUM', idKti);
+}
+
+async function openChatDrawer(defaultTopic, overrideKtiId) {
+  if (!state.user) return;
+  const ktis = state.workspace.ktis || [];
+  const targetKtiId = overrideKtiId || state.chatKtiId || (state.workspace.activeKti && state.workspace.activeKti.id_kti) || (ktis[0] ? ktis[0].id_kti : '');
+  state.chatKtiId = targetKtiId;
+  if (defaultTopic) state.chatTopic = defaultTopic;
+  state.chatOpen = true;
+
+  const modal = document.getElementById('chatDrawerModal');
+  if (modal) modal.classList.remove('hidden');
+
+  if (targetKtiId && (!state.workspace.activeKti || String(state.workspace.activeKti.id_kti) !== String(targetKtiId))) {
+    await switchChatKti(targetKtiId);
+  } else {
+    renderChatHeader();
+    populateChatTopicOptions();
+    renderChatMessages();
+  }
+  const inputEl = document.getElementById('chatMessageInput');
+  if (inputEl) inputEl.focus();
+  refreshIcons();
+}
+
+function closeChatDrawer() {
+  state.chatOpen = false;
+  const modal = document.getElementById('chatDrawerModal');
+  if (modal) modal.classList.add('hidden');
+}
+
+async function refreshChatDrawerData() {
+  if (!state.user) return;
+  const targetId = state.chatKtiId || (state.workspace.activeKti && state.workspace.activeKti.id_kti) || '';
+  await refreshWorkspaceFromBackend(targetId);
+  if (state.chatOpen) {
+    renderChatHeader();
+    populateChatTopicOptions();
+    renderChatMessages();
+  }
+}
+
+async function switchChatKti(idKti) {
+  if (!state.user || !idKti) return;
+  state.chatKtiId = idKti;
+  try {
+    const res = await callBackend('getWorkspace', {
+      id_user: state.user.id_user,
+      selected_id_kti: idKti
+    });
+    state.workspace = res.workspace;
+    if (state.user.role === 'guru') {
+      state.guruSelectedKtiId = idKti;
+      if (state.guruPage === 'review') renderGuruSelectedTeamDetail();
+    }
+    renderNotifications();
+    renderChatHeader();
+    populateChatTopicOptions();
+    renderChatMessages();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function setChatFilter(filter) {
+  state.chatFilter = filter || 'all';
+  renderChatMessages();
+}
+
+function renderChatHeader() {
+  const kti = state.workspace.activeKti;
+  const ktis = state.workspace.ktis || [];
+  const subEl = document.getElementById('chatDrawerSubtitle');
+  if (subEl) {
+    subEl.textContent = kti ? `${kti.nama_tim || 'Santri'} — ${kti.judul || 'Judul Belum Diisi'}` : 'Belum ada data Karya Tulis';
+  }
+  const selWrap = document.getElementById('chatKtiSelectorWrap');
+  const selEl = document.getElementById('chatKtiSelector');
+  if (selWrap && selEl) {
+    const showSelector = (state.user && (state.user.role === 'guru' || state.user.role === 'admin') && ktis.length > 0);
+    selWrap.classList.toggle('hidden', !showSelector);
+    if (showSelector) {
+      selEl.innerHTML = ktis.map((k) => `<option value="${escapeHtml(k.id_kti)}">${escapeHtml(k.nama_tim || 'Santri')} — ${escapeHtml(k.judul || 'Tanpa Judul')}</option>`).join('');
+      if (kti) selEl.value = kti.id_kti;
+    }
+  }
+}
+
+function populateChatTopicOptions() {
+  const sel = document.getElementById('chatTopicSelect');
+  if (!sel) return;
+  const kti = state.workspace.activeKti;
+  const idKti = kti ? kti.id_kti : '';
+  let html = '<option value="UMUM">Diskusi / Pertanyaan Umum</option>';
+  html += '<option value="JUDUL">Judul Penelitian</option>';
+
+  if (idKti) {
+    const propCodes = getStageSectionCodes('proposal', idKti);
+    html += '<optgroup label="Tahap 1: Proposal">';
+    propCodes.forEach((c) => {
+      const m = getSectionMeta(c, idKti, 'proposal');
+      html += `<option value="proposal|${escapeHtml(c)}">${escapeHtml(m.label || m.short)}</option>`;
+    });
+    html += '</optgroup>';
+
+    if (kti.tahap_aktif === 'laporan') {
+      const lapCodes = getStageSectionCodes('laporan', idKti);
+      html += '<optgroup label="Tahap 2: Laporan">';
+      lapCodes.forEach((c) => {
+        const m = getSectionMeta(c, idKti, 'laporan');
+        html += `<option value="laporan|${escapeHtml(c)}">${escapeHtml(m.label || m.short)}</option>`;
+      });
+      html += '</optgroup>';
+    }
+  }
+  sel.innerHTML = html;
+  if (state.chatTopic && Array.from(sel.options).some((o) => o.value === state.chatTopic)) {
+    sel.value = state.chatTopic;
+  } else {
+    sel.value = 'UMUM';
+  }
+}
+
+function renderChatMessages() {
+  const container = document.getElementById('chatMessagesContainer');
+  if (!container) return;
+
+  document.querySelectorAll('#chatFilterChips .chat-filter-btn').forEach((btn) => {
+    const f = btn.getAttribute('data-chat-filter');
+    const active = f === (state.chatFilter || 'all');
+    btn.className = 'chat-filter-btn px-2.5 py-1 rounded-full text-[11px] font-heading font-bold transition-colors ' +
+      (active ? 'bg-red-600 text-white shadow-xs' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:border-red-300');
+  });
+
+  const kti = state.workspace.activeKti;
+  if (!kti) {
+    container.innerHTML = '<div class="text-center text-xs text-slate-400 py-10">Belum ada Karya Tulis yang dipilih.</div>';
+    return;
+  }
+
+  const viewerRoleGroup = (state.user && state.user.role === 'siswa') ? 'siswa' : 'guru';
+  const sorted = (state.workspace.logs || []).slice().sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());
+
+  const filtered = sorted.filter((l) => {
+    const filter = state.chatFilter || 'all';
+    if (filter === 'all') return true;
+    const topic = resolveLogTopicInfo(l, kti);
+    if (filter === 'chat') return Number(l.versi || 0) === 0 || String(l.id_log || '').indexOf('CHAT-') === 0;
+    return topic.group === filter;
+  });
+
+  if (!filtered.length) {
+    container.innerHTML = `
+      <div class="text-center py-10 space-y-2 text-xs text-slate-400">
+        <i data-lucide="message-circle" class="w-8 h-8 mx-auto text-slate-300 dark:text-slate-600"></i>
+        <p>Belum ada riwayat revisi atau pesan chat pada filter ini.</p>
+        <p class="text-[11px]">Gunakan kolom di bawah untuk mulai bertanya atau berdiskusi dengan pembimbing/santri.</p>
+      </div>
+    `;
+    refreshIcons();
+    return;
+  }
+
+  container.innerHTML = filtered.map((l) => {
+    const senderRole = detectClientLogSenderRole(l);
+    const isMine = senderRole === viewerRoleGroup;
+    const topic = resolveLogTopicInfo(l, kti);
+    const isFormalReview = Number(l.versi || 0) > 0;
+    const roleLabel = senderRole === 'siswa' ? 'Santri' : 'Pembimbing';
+    const typePill = isFormalReview
+      ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-mono text-[10px]">Log v${l.versi}</span>`
+      : `<span class="px-1.5 py-0.5 rounded bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300 font-heading font-bold text-[10px]">Chat</span>`;
+    const alignWrap = isMine ? 'justify-end' : 'justify-start';
+    const bubbleCls = isMine
+      ? 'bg-red-50/85 dark:bg-red-950/40 border-red-200 dark:border-red-800/70 rounded-2xl rounded-tr-xs'
+      : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 rounded-2xl rounded-tl-xs';
+    const topicBtn = topic.section
+      ? `<button type="button" onclick="jumpFromChatLog('${escapeHtml(topic.tahap)}','${escapeHtml(topic.section)}','${escapeHtml(kti.id_kti)}')" class="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-700 hover:bg-red-100 dark:hover:bg-red-900/50 text-slate-700 dark:text-slate-200 text-[10px] font-heading font-bold transition-colors" title="Buka bagian ini">${escapeHtml(topic.label)}</button>`
+      : `<span class="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 text-[10px] font-heading font-bold">${escapeHtml(topic.label)}</span>`;
+    const timeStr = l.timestamp ? new Date(l.timestamp).toLocaleString('id-ID') : '';
+
+    return `
+      <div class="flex ${alignWrap}">
+        <div class="max-w-[88%] p-3 border shadow-2xs space-y-1.5 ${bubbleCls}">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              ${topicBtn}
+              ${typePill}
+            </div>
+            <span class="text-[10px] text-slate-400">${timeStr}</span>
+          </div>
+          <div class="text-xs text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-line">${escapeHtml(l.catatan)}</div>
+          <div class="text-[10px] font-semibold text-slate-500 dark:text-slate-400">${escapeHtml(l.pengirim)} (${roleLabel})</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.scrollTop = container.scrollHeight;
+  refreshIcons();
+}
+
+async function jumpFromChatLog(tahap, sectionCode, idKti) {
+  closeChatDrawer();
+  if (!state.user) return;
+  if (state.user.role === 'siswa') {
+    if (tahap && (tahap === 'proposal' || (state.workspace.activeKti && state.workspace.activeKti.tahap_aktif === 'laporan'))) {
+      state.viewingStage = tahap;
+      updateStageTabsUi();
+    }
+    selectSiswaSection(sectionCode || 'COVER');
+  } else if (state.user.role === 'guru') {
+    if (sectionCode && sectionCode !== 'COVER') state.guruSelectedCode = sectionCode;
+    await selectGuruTeam(idKti, true, tahap || undefined);
+  }
+}
+
+async function sendBimbinganChat() {
+  if (!state.user) return;
+  const kti = state.workspace.activeKti;
+  if (!kti) return showToast('Pilih Karya Tulis terlebih dahulu.', 'warning');
+
+  const inputEl = document.getElementById('chatMessageInput');
+  const topicEl = document.getElementById('chatTopicSelect');
+  const btnEl = document.getElementById('btnSendChat');
+  const pesan = inputEl ? inputEl.value.trim() : '';
+  const topic = topicEl ? topicEl.value : 'UMUM';
+
+  if (!pesan) return showToast('Tuliskan pesan atau pertanyaan terlebih dahulu.', 'warning');
+  state.chatTopic = topic;
+
+  if (btnEl) btnEl.disabled = true;
+  try {
+    await callBackend('sendChatMessage', {
+      caller_id: state.user.id_user,
+      id_kti: kti.id_kti,
+      topic,
+      pesan,
+      pengirim: state.user.nama_lengkap
+    });
+    if (inputEl) inputEl.value = '';
+    await refreshChatDrawerData();
+    showToast('Pesan terkirim.', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    if (btnEl) btnEl.disabled = false;
   }
 }
