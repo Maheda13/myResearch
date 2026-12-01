@@ -6,5 +6,5 @@
  * Contoh: 'https://script.google.com/macros/s/AKfycbxxxxxxxxxxxxxxxxx/exec'
  */
 window.APP_CONFIG = {
-  GAS_URL: 'https://script.google.com/macros/s/AKfycbw5SYjWWxJYIcK_bycj5e0ml9uuEe2g7VlnLleg5lzAEzpZKYn7oVHtI_bfB_X9Jh8u/exec'
+  GAS_URL: 'https://script.google.com/macros/s/AKfycbyN_tp4OJ05SAMbpHAeZYIEEx2NetG7gADB1jcTOKsIu6ef9oDOYimJpI2hwmvckROb/exec'
 };

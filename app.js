@@ -10,7 +10,8 @@
 const STORAGE_KEYS = {
   THEME: 'maheda_portfolio_theme',
   SESSION: 'mymasterpiece_session_v1',
-  AUTOSAVE_PREFIX: 'mymasterpiece_autosave_'
+  AUTOSAVE_PREFIX: 'mymasterpiece_autosave_',
+  NOTIF_READ_PREFIX: 'mymasterpiece_notif_read_'
 };
 
 const MAX_CELL_CHARS = 49000;
@@ -220,7 +221,8 @@ const state = {
   adminTab: 'monitoring',
   exportTarget: { tahap: 'proposal', idKti: '' },
   isFocusMode: false,
-  confirmCallback: null
+  confirmCallback: null,
+  notifPollTimer: null
 };
 
 // ==================== PURE-JS SHA-256 (HTTP & FILE:// SAFE) ====================
@@ -314,6 +316,16 @@ document.addEventListener('DOMContentLoaded', function () {
       }
     } else if (ev.key === 'Escape' && state.isFocusMode) {
       toggleFocusMode(false);
+    } else if (ev.key === 'Escape') {
+      const np = document.getElementById('notifPanel');
+      if (np) np.classList.add('hidden');
+    }
+  });
+  document.addEventListener('click', function (ev) {
+    const wrap = document.getElementById('navNotifWrap');
+    const panel = document.getElementById('notifPanel');
+    if (wrap && panel && !panel.classList.contains('hidden') && !wrap.contains(ev.target)) {
+      panel.classList.add('hidden');
     }
   });
   refreshIcons();
@@ -687,12 +699,18 @@ async function restoreSessionIfPresent() {
 
 function logoutUser() {
   if (state.isFocusMode) toggleFocusMode(false);
+  clearInterval(state.notifPollTimer);
+  state.notifPollTimer = null;
   state.user = null;
   state.guruPage = 'dashboard';
   state.guruSelectedKtiId = '';
   localStorage.removeItem(STORAGE_KEYS.SESSION);
   document.getElementById('navUserBox').classList.add('hidden');
   document.getElementById('navUserBox').classList.remove('flex');
+  const notifWrap = document.getElementById('navNotifWrap');
+  if (notifWrap) notifWrap.classList.add('hidden');
+  const notifPanel = document.getElementById('notifPanel');
+  if (notifPanel) notifPanel.classList.add('hidden');
   showView('viewLogin');
   switchAuthTab('login');
   showToast('Anda telah keluar.', 'info');
@@ -722,8 +740,13 @@ function routeByRole() {
   const navBox = document.getElementById('navUserBox');
   navBox.classList.remove('hidden');
   navBox.classList.add('flex');
+  const notifWrap = document.getElementById('navNotifWrap');
+  if (notifWrap) notifWrap.classList.remove('hidden');
   document.getElementById('navUserName').textContent = state.user.nama_lengkap;
   document.getElementById('navUserRole').textContent = formatRoleLabel(state.user.role);
+
+  renderNotifications();
+  startNotifPolling();
 
   if (state.user.role === 'siswa') {
     showView('viewSiswa');
@@ -736,6 +759,151 @@ function routeByRole() {
     initAdminWorkspace();
   }
   refreshIcons();
+}
+
+// ==================== NOTIFICATIONS SYSTEM ====================
+
+function startNotifPolling() {
+  clearInterval(state.notifPollTimer);
+  if (!state.user) return;
+  state.notifPollTimer = setInterval(async function () {
+    if (!state.user || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
+    try {
+      const res = await callBackend('getWorkspace', {
+        id_user: state.user.id_user,
+        selected_id_kti: (state.workspace.activeKti && state.workspace.activeKti.id_kti) || ''
+      });
+      state.workspace.notifications = res.workspace.notifications || [];
+      state.workspace.bagianStats = res.workspace.bagianStats || state.workspace.bagianStats;
+      if (res.workspace.activeKti && state.workspace.activeKti && res.workspace.activeKti.id_kti === state.workspace.activeKti.id_kti) {
+        state.workspace.logs = res.workspace.logs || state.workspace.logs;
+        state.workspace.activeKti = res.workspace.activeKti;
+      }
+      renderNotifications();
+    } catch (e) {}
+  }, 60000);
+}
+
+function getNotifReadStorageKey() {
+  return state.user ? (STORAGE_KEYS.NOTIF_READ_PREFIX + state.user.id_user) : '';
+}
+
+function getReadNotifMap() {
+  const k = getNotifReadStorageKey();
+  if (!k) return {};
+  try {
+    return JSON.parse(localStorage.getItem(k) || '{}') || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function isNotificationUnread(n) {
+  if (!n) return false;
+  const map = getReadNotifMap();
+  const stamp = String(n.timestamp || '');
+  return map[n.id] !== stamp;
+}
+
+function markNotificationRead(n) {
+  const k = getNotifReadStorageKey();
+  if (!k || !n) return;
+  const map = getReadNotifMap();
+  map[n.id] = String(n.timestamp || '');
+  localStorage.setItem(k, JSON.stringify(map));
+}
+
+function markAllNotificationsRead() {
+  const k = getNotifReadStorageKey();
+  if (!k) return;
+  const map = getReadNotifMap();
+  (state.workspace.notifications || []).forEach((n) => {
+    map[n.id] = String(n.timestamp || '');
+  });
+  localStorage.setItem(k, JSON.stringify(map));
+  renderNotifications();
+}
+
+function toggleNotifPanel(ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  const panel = document.getElementById('notifPanel');
+  if (!panel) return;
+  const willOpen = panel.classList.contains('hidden');
+  panel.classList.toggle('hidden', !willOpen);
+  if (willOpen) renderNotifications();
+}
+
+function renderNotifications() {
+  const list = state.workspace.notifications || [];
+  const unreadCount = list.filter(isNotificationUnread).length;
+
+  const badge = document.getElementById('navNotifBadge');
+  if (badge) {
+    badge.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
+    badge.classList.toggle('hidden', unreadCount === 0);
+  }
+
+  const listEl = document.getElementById('notifList');
+  if (!listEl) return;
+
+  if (!list.length) {
+    listEl.innerHTML = '<div class="p-6 text-center text-xs text-slate-400">Belum ada notifikasi baru.</div>';
+    return;
+  }
+
+  const iconPalette = {
+    acc: { icon: 'check-circle-2', cls: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400' },
+    revisi: { icon: 'alert-circle', cls: 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400' },
+    review: { icon: 'clock', cls: 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400' },
+    info: { icon: 'sparkles', cls: 'bg-sky-50 dark:bg-sky-950/60 text-sky-600 dark:text-sky-400' }
+  };
+
+  listEl.innerHTML = list.map((n, idx) => {
+    const unread = isNotificationUnread(n);
+    const pal = iconPalette[n.type] || iconPalette.info;
+    const timeLabel = n.timestamp ? new Date(n.timestamp).toLocaleString('id-ID') : '';
+    return `
+      <button type="button" onclick="handleNotificationClick(${idx})"
+        class="w-full p-3.5 text-left flex items-start gap-3 hover:bg-slate-50 dark:hover:bg-slate-700/50 transition-colors ${unread ? 'bg-red-50/40 dark:bg-red-950/20' : ''}">
+        <div class="w-8 h-8 rounded-xl ${pal.cls} flex items-center justify-center shrink-0 mt-0.5">
+          <i data-lucide="${pal.icon}" class="w-4 h-4"></i>
+        </div>
+        <div class="flex-1 min-w-0 space-y-0.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-heading font-bold text-slate-900 dark:text-white truncate">${escapeHtml(n.title)}</span>
+            ${unread ? '<span class="w-2 h-2 rounded-full bg-red-600 shrink-0"></span>' : ''}
+          </div>
+          <p class="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-2 leading-snug">${escapeHtml(n.message)}</p>
+          <div class="text-[10px] text-slate-400">${escapeHtml(n.actor || '')}${timeLabel ? ' • ' + timeLabel : ''}</div>
+        </div>
+      </button>
+    `;
+  }).join('');
+  refreshIcons();
+}
+
+async function handleNotificationClick(idx) {
+  const list = state.workspace.notifications || [];
+  const n = list[idx];
+  if (!n) return;
+  markNotificationRead(n);
+  renderNotifications();
+  const panel = document.getElementById('notifPanel');
+  if (panel) panel.classList.add('hidden');
+
+  const t = n.target || {};
+  if (t.view === 'siswa') {
+    if (t.tahap && (t.tahap === 'proposal' || (state.workspace.activeKti && state.workspace.activeKti.tahap_aktif === 'laporan'))) {
+      state.viewingStage = t.tahap;
+      updateStageTabsUi();
+    }
+    selectSiswaSection(t.section || 'COVER');
+  } else if (t.view === 'guru' && t.id_kti) {
+    if (t.section) state.guruSelectedCode = t.section;
+    await selectGuruTeam(t.id_kti, true, t.tahap);
+  } else if (t.view === 'admin') {
+    switchAdminTab(t.tab || 'monitoring');
+  }
 }
 
 async function refreshWorkspaceFromBackend(selectedIdKti) {
@@ -927,14 +1095,19 @@ function populateCoverMetadataForm() {
   const members = String(kti.nama_tim || state.user.nama_lengkap || '').split(',').map((s) => s.trim()).filter(Boolean);
   renderTeamMembersInputs(members.length ? members : [state.user.nama_lengkap]);
 
-  const titleLogs = state.workspace.logs.filter((l) => l.id_bagian === ('JUDUL-' + kti.id_kti));
+  const titleLogs = (state.workspace.logs || []).filter((l) => String(l.id_bagian) === ('JUDUL-' + kti.id_kti));
   const logBox = document.getElementById('titleLogContainer');
   if (titleLogs.length) {
-    logBox.innerHTML = '<div class="text-xs font-heading font-bold text-slate-600 dark:text-slate-300 mb-1.5">Catatan Pembimbing tentang Judul:</div>' +
+    const isRev = kti.status_judul === 'revisi';
+    const isAcc = kti.status_judul === 'acc';
+    const boxStyle = isRev
+      ? 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800/60'
+      : (isAcc ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60' : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700');
+    logBox.innerHTML = '<div class="text-xs font-heading font-bold text-slate-700 dark:text-slate-200 mb-1.5">Catatan Review Judul Penelitian:</div>' +
       titleLogs.slice().reverse().map((l) => `
-        <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs mb-1.5">
-          <div class="flex justify-between text-[10px] text-slate-400 mb-0.5"><span>${escapeHtml(l.pengirim)}</span><span>${new Date(l.timestamp).toLocaleString('id-ID')}</span></div>
-          <div>${escapeHtml(l.catatan)}</div>
+        <div class="p-3 rounded-xl border text-xs mb-1.5 ${boxStyle}">
+          <div class="flex justify-between text-[10px] text-slate-500 dark:text-slate-400 mb-0.5"><span class="font-bold">${escapeHtml(l.pengirim)}</span><span>${new Date(l.timestamp).toLocaleString('id-ID')}</span></div>
+          <div class="text-slate-800 dark:text-slate-100">${escapeHtml(l.catatan)}</div>
         </div>
       `).join('');
   } else {
@@ -1917,7 +2090,7 @@ function renderGuruTeamList() {
   refreshIcons();
 }
 
-async function selectGuruTeam(idKti, goToReviewPage = false) {
+async function selectGuruTeam(idKti, goToReviewPage = false, overrideStage) {
   state.guruSelectedKtiId = idKti;
   if (goToReviewPage) state.guruPage = 'review';
   try {
@@ -1927,7 +2100,8 @@ async function selectGuruTeam(idKti, goToReviewPage = false) {
     });
     state.workspace = res.workspace;
     const activeKti = state.workspace.activeKti;
-    state.guruViewingStage = activeKti ? activeKti.tahap_aktif : 'proposal';
+    state.guruViewingStage = overrideStage || (activeKti ? activeKti.tahap_aktif : 'proposal');
+    renderNotifications();
     initGuruWorkspace();
   } catch (err) {
     showToast(err.message, 'error');
